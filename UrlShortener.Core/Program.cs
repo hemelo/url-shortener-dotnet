@@ -10,6 +10,9 @@ builder.Host.ConfigureSerilog();
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen();
 
+// Add Application Layer
+builder.Services.AddApplicationServices(builder.Configuration);
+
 // Add Infrastructure Layer
 builder.Services.AddInfrastructure(builder.Configuration);
 
@@ -18,6 +21,9 @@ builder.Services.AddObservability(builder.Configuration);
 
 // Add Authentication & Authorization
 builder.Services.AddAuthenticationServices(builder.Configuration);
+
+// Add Background Services
+builder.Services.AddBackgroundServices();
 
 var app = builder.Build();
 

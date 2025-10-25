@@ -15,6 +15,13 @@ namespace UrlShortener.Core.Configuration;
 
 public static class DependencyInjection
 {
+    public static void AddApplicationServices(this IServiceCollection services, IConfiguration configuration)
+    {
+        // Application Services
+        services.AddScoped<IUrlShortenerService, UrlShortenerService>();
+        services.AddScoped<IUrlRedirectService, UrlRedirectService>();
+    }
+
     public static void AddInfrastructure(this IServiceCollection services, IConfiguration configuration)
     {
         // Database
@@ -28,6 +35,10 @@ public static class DependencyInjection
         var redisConnection = configuration["Redis"] ?? "localhost:6379";
         var multiplexer = ConnectionMultiplexer.Connect(redisConnection);
         services.AddSingleton<IConnectionMultiplexer>(multiplexer);
+
+        // Cache Services
+        services.AddSingleton<ICacheService, RedisCacheService>();
+        services.AddSingleton<IClickCounterService, RedisClickCounterService>();
     }
 
     public static void AddObservability(this IServiceCollection services, IConfiguration configuration)
@@ -67,5 +78,10 @@ public static class DependencyInjection
             });
 
         services.AddAuthorization();
+    }
+
+    public static void AddBackgroundServices(this IServiceCollection services)
+    {
+        services.AddHostedService<ClicksFlushService>();
     }
 }
