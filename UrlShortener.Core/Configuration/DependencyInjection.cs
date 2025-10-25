@@ -1,0 +1,71 @@
+using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.EntityFrameworkCore;
+using OpenTelemetry.Resources;
+using OpenTelemetry.Trace;
+using Serilog;
+using Serilog.Sinks.Elasticsearch;
+using StackExchange.Redis;
+using UrlShortener.Core.Application.Interfaces;
+using UrlShortener.Core.Application.Services;
+using UrlShortener.Core.BackgroundServices;
+using UrlShortener.Core.Infrastructure.Cache;
+using UrlShortener.Core.Infrastructure.Data;
+
+namespace UrlShortener.Core.Configuration;
+
+public static class DependencyInjection
+{
+    public static void AddInfrastructure(this IServiceCollection services, IConfiguration configuration)
+    {
+        // Database
+        services.AddDbContext<AppDbContext>(options =>
+            options.UseNpgsql(configuration.GetConnectionString("Default")));
+
+        services.AddDbContextFactory<AppDbContext>(options =>
+            options.UseNpgsql(configuration.GetConnectionString("Default")));
+
+        // Redis
+        var redisConnection = configuration["Redis"] ?? "localhost:6379";
+        var multiplexer = ConnectionMultiplexer.Connect(redisConnection);
+        services.AddSingleton<IConnectionMultiplexer>(multiplexer);
+    }
+
+    public static void AddObservability(this IServiceCollection services, IConfiguration configuration)
+    {
+        // OpenTelemetry + Jaeger
+        services.AddOpenTelemetry()
+            .WithTracing(tracing => tracing
+                .SetResourceBuilder(ResourceBuilder.CreateDefault().AddService("url-shortener"))
+                .AddAspNetCoreInstrumentation()
+                .AddHttpClientInstrumentation()
+                .AddEntityFrameworkCoreInstrumentation()
+                .AddOtlpExporter());
+    }
+
+    public static void ConfigureSerilog(this IHostBuilder hostBuilder)
+    {
+        hostBuilder.UseSerilog((context, configuration) => configuration
+            .Enrich.FromLogContext()
+            .WriteTo.Console()
+            .WriteTo.Elasticsearch(new ElasticsearchSinkOptions(
+                new Uri(context.Configuration["Elastic:Url"] ?? "http://localhost:9200"))
+            {
+                AutoRegisterTemplate = true,
+                DetectElasticsearchVersion = true,
+                PipelineName = context.Configuration["Elastic:IngestPipeline"]
+            }));
+    }
+
+    public static void AddAuthenticationServices(this IServiceCollection services, IConfiguration configuration)
+    {
+        services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+            .AddJwtBearer(options =>
+            {
+                options.Authority = configuration["Keycloak:Authority"];
+                options.RequireHttpsMetadata = false;
+                options.TokenValidationParameters.ValidateAudience = false;
+            });
+
+        services.AddAuthorization();
+    }
+}
