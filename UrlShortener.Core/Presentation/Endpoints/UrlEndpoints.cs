@@ -3,6 +3,8 @@ using Microsoft.AspNetCore.Http.HttpResults;
 using Serilog;
 using UrlShortener.Core.Application.DTOs;
 using UrlShortener.Core.Application.Interfaces;
+using UrlShortener.Core.Domain.Events;
+using UrlShortener.Core.Infrastructure.Messaging;
 using UrlShortener.Core.Shared.Extensions;
 using UrlShortener.Core.Shared.Utilities;
 
@@ -43,6 +45,7 @@ public static class UrlEndpoints
     private static async Task<IResult> RedirectToLongUrlAsync(
         string hash,
         IUrlRedirectService urlRedirectService,
+        IEventPublisher eventPublisher,
         HttpContext httpContext)
     {
         var (ip, _) = ClientIpHelper.GetClientIp(httpContext);
@@ -55,8 +58,19 @@ public static class UrlEndpoints
             return Results.NotFound();
         }
 
-        // Record click asynchronously
-        _ = urlRedirectService.RecordClickAsync(hash);
+        // Publish click event asynchronously - fire and forget
+        // This is extremely fast and won't block the redirect
+        _ = Task.Run(() =>
+        {
+            eventPublisher.Publish(new UrlClickedEvent
+            {
+                Hash = hash,
+                IpAddress = ip ?? "unknown",
+                UserAgent = userAgent,
+                ClickedAt = DateTimeOffset.UtcNow,
+                Referrer = httpContext.Request.Headers.Referer.ToString()
+            });
+        });
 
         Log.Logger.WithRequest(httpContext)
             .Information("Redirect {Hash} to {Target} ip={Ip} ua={UserAgent}",

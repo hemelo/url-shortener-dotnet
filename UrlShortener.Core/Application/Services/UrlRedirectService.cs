@@ -1,6 +1,7 @@
 using Microsoft.Extensions.Logging;
 using UrlShortener.Core.Application.Interfaces;
 using UrlShortener.Core.Infrastructure.Cache;
+using UrlShortener.Core.Infrastructure.Messaging;
 using UrlShortener.Core.Shared.Utilities;
 
 namespace UrlShortener.Core.Application.Services;
@@ -9,18 +10,18 @@ public class UrlRedirectService : IUrlRedirectService
 {
     private readonly IUrlShortenerService _urlShortenerService;
     private readonly ICacheService _cacheService;
-    private readonly IClickCounterService _clickCounterService;
+    private readonly IEventPublisher _eventPublisher;
     private readonly ILogger<UrlRedirectService> _logger;
 
     public UrlRedirectService(
         IUrlShortenerService urlShortenerService,
         ICacheService cacheService,
-        IClickCounterService clickCounterService,
+        IEventPublisher eventPublisher,
         ILogger<UrlRedirectService> logger)
     {
         _urlShortenerService = urlShortenerService;
         _cacheService = cacheService;
-        _clickCounterService = clickCounterService;
+        _eventPublisher = eventPublisher;
         _logger = logger;
     }
 
@@ -93,6 +94,28 @@ public class UrlRedirectService : IUrlRedirectService
 
     public Task RecordClickAsync(string hash)
     {
-        return _clickCounterService.IncrementClickAsync(hash);
+        // Fire-and-forget: publish click event to RabbitMQ
+        // This is non-blocking and won't slow down the redirect
+        // No need to await - we don't want to delay the user's redirect
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                _eventPublisher.Publish(new Domain.Events.UrlClickedEvent
+                {
+                    Hash = hash,
+                    IpAddress = "N/A", // Will be set by endpoint
+                    UserAgent = "N/A", // Will be set by endpoint
+                    ClickedAt = DateTimeOffset.UtcNow
+                });
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Failed to publish click event for hash {Hash}", hash);
+                // Don't throw - we don't want to fail the redirect if event publishing fails
+            }
+        });
+
+        return Task.CompletedTask;
     }
 }
