@@ -1,6 +1,7 @@
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
+using OpenTelemetry.Metrics;
 using OpenTelemetry.Resources;
 using OpenTelemetry.Trace;
 using RabbitMQ.Client;
@@ -132,10 +133,9 @@ public static class DependencyInjection
                 .AddHttpClientInstrumentation()
                 .AddEntityFrameworkCoreInstrumentation(options =>
                 {
-                    options.SetDbStatementForText = true;
-                    options.SetDbStatementForStoredProcedure = true;
                     options.EnrichWithIDbCommand = (activity, command) =>
                     {
+                        activity.SetTag("db.statement", command.CommandText);
                         activity.SetTag("db.statement_length", command.CommandText?.Length ?? 0);
                     };
                 })
@@ -143,13 +143,19 @@ public static class DependencyInjection
                 {
                     options.Endpoint = new Uri(configuration["OpenTelemetry:OtlpEndpoint"] ?? "http://localhost:4317");
                 }))
-            .WithMetrics(metrics => metrics
-                .AddAspNetCoreInstrumentation()
-                .AddHttpClientInstrumentation()
-                .AddRuntimeInstrumentation()
-                .AddProcessInstrumentation()
-                .AddMeter("UrlShortener.Core")
-                .AddPrometheusExporter());
+            .WithMetrics(builder =>
+            {
+                builder.AddPrometheusExporter();
+
+                builder.AddMeter("Microsoft.AspNetCore.Hosting",
+                                "Microsoft.AspNetCore.Server.Kestrel");
+                builder.AddView("http.server.request.duration",
+                    new ExplicitBucketHistogramConfiguration
+                    {
+                        Boundaries = new double[] { 0, 0.005, 0.01, 0.025, 0.05,
+                            0.075, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10 }
+                    });
+            });
 
         // Add Prometheus endpoint
         services.AddMetrics();
