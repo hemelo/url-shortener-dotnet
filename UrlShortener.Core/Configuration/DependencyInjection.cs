@@ -1,5 +1,6 @@
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Diagnostics.HealthChecks;
 using OpenTelemetry.Resources;
 using OpenTelemetry.Trace;
 using RabbitMQ.Client;
@@ -8,11 +9,10 @@ using Serilog.Sinks.Elasticsearch;
 using StackExchange.Redis;
 using UrlShortener.Core.Application.Interfaces;
 using UrlShortener.Core.Application.Services;
-using UrlShortener.Core.BackgroundServices;
-using UrlShortener.Core.Domain.Events;
 using UrlShortener.Core.Infrastructure.Cache;
 using UrlShortener.Core.Infrastructure.Data;
 using UrlShortener.Core.Infrastructure.Messaging;
+using UrlShortener.Core.Infrastructure.Resilience.HealthChecks;
 
 namespace UrlShortener.Core.Configuration;
 
@@ -24,8 +24,7 @@ public static class DependencyInjection
         services.AddScoped<IUrlShortenerService, UrlShortenerService>();
         services.AddScoped<IUrlRedirectService, UrlRedirectService>();
 
-        // Event Consumers
-        services.AddScoped<IEventConsumer<UrlClickedEvent>, UrlClickEventConsumer>();
+        // Note: Event consumers are now handled by the dedicated UrlShortener.Consumers project
     }
 
     public static void AddInfrastructure(this IServiceCollection services, IConfiguration configuration)
@@ -44,7 +43,6 @@ public static class DependencyInjection
 
         // Cache Services
         services.AddSingleton<ICacheService, RedisCacheService>();
-        services.AddSingleton<IClickCounterService, RedisClickCounterService>();
 
         // RabbitMQ
         var rabbitMqHost = configuration["RabbitMQ:Host"] ?? "localhost";
@@ -59,14 +57,16 @@ public static class DependencyInjection
             UserName = rabbitMqUser,
             Password = rabbitMqPass,
             DispatchConsumersAsync = true, // Enable async consumers
-            AutomaticRecoveryEnabled = true,
-            NetworkRecoveryInterval = TimeSpan.FromSeconds(10)
+            AutomaticRecoveryEnabled = true, // Auto-reconnect on connection failures
+            NetworkRecoveryInterval = TimeSpan.FromSeconds(10),
+            RequestedHeartbeat = TimeSpan.FromSeconds(60), // Detect dead connections
+            ContinuationTimeout = TimeSpan.FromSeconds(20) // Timeout for async operations
         };
 
-        var connection = factory.CreateConnection();
+        var connection = factory.CreateConnection("url-shortener-core-publisher");
         services.AddSingleton(connection);
 
-        // Messaging Services
+        // Messaging Services - RabbitMqEventPublisher now has built-in resilience
         services.AddSingleton<IEventPublisher, RabbitMqEventPublisher>();
     }
 
@@ -111,10 +111,35 @@ public static class DependencyInjection
 
     public static void AddBackgroundServices(this IServiceCollection services)
     {
-        // Add RabbitMQ consumer for processing click events
-        services.AddHostedService<RabbitMqConsumerService>();
+        // Note: RabbitMQ consumers are now handled by the dedicated UrlShortener.Consumers project
+        // No background services needed in the Core API project
+    }
 
-        // Optional: Keep the old Redis-based flusher as fallback
-        // services.AddHostedService<ClicksFlushService>();
+    public static void AddHealthChecks(this IServiceCollection services, IConfiguration configuration)
+    {
+        var healthChecksBuilder = services.AddHealthChecks();
+
+        // PostgreSQL health check with retry
+        healthChecksBuilder.AddNpgSql(
+            configuration.GetConnectionString("Default")!,
+            name: "postgresql",
+            failureStatus: HealthStatus.Unhealthy,
+            tags: new[] { "ready", "db" });
+
+        // Redis health check
+        healthChecksBuilder.AddCheck<RedisHealthCheck>(
+            name: "redis",
+            failureStatus: HealthStatus.Degraded,
+            tags: new[] { "ready", "cache" });
+
+        // RabbitMQ health check
+        healthChecksBuilder.AddCheck<RabbitMqHealthCheck>(
+            name: "rabbitmq",
+            failureStatus: HealthStatus.Degraded,
+            tags: new[] { "ready", "messaging" });
+
+        // Register custom health checks
+        services.AddSingleton<RabbitMqHealthCheck>();
+        services.AddSingleton<RedisHealthCheck>();
     }
 }

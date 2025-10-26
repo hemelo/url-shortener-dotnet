@@ -25,6 +25,9 @@ builder.Services.AddAuthenticationServices(builder.Configuration);
 // Add Background Services
 builder.Services.AddBackgroundServices();
 
+// Add Health Checks
+builder.Services.AddHealthChecks(builder.Configuration);
+
 var app = builder.Build();
 
 // Configure HTTP request pipeline
@@ -41,5 +44,6 @@ app.UseAuthorization();
 
 // Map Endpoints
 app.MapUrlEndpoints();
+app.MapHealthCheckEndpoints();
 
 app.Run();

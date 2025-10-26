@@ -18,8 +18,6 @@ public static class UrlEndpoints
             .RequireAuthorization();
 
         app.MapGet("/api/v1/shortUrl/{hash}", RedirectToLongUrlAsync);
-
-        app.MapGet("/healthz", () => Results.Ok(new { status = "ok" }));
     }
 
     private static async Task<IResult> CreateShortUrlAsync(

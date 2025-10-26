@@ -24,6 +24,14 @@
         <PackageReference Include="Serilog.AspNetCore" Version="8.0.3"/>
         <PackageReference Include="Serilog.Sinks.Elasticsearch" Version="10.0.0"/>
         <PackageReference Include="RabbitMQ.Client" Version="6.8.1"/>
+        <PackageReference Include="Polly" Version="8.5.0"/>
+        <PackageReference Include="AspNetCore.HealthChecks.Npgsql" Version="9.0.1"/>
+        <PackageReference Include="AspNetCore.HealthChecks.Redis" Version="9.0.1"/>
+        <PackageReference Include="AspNetCore.HealthChecks.RabbitMQ" Version="9.0.1"/>
+    </ItemGroup>
+
+    <ItemGroup>
+        <ProjectReference Include="..\UrlShortener.Messaging.Contracts\UrlShortener.Messaging.Contracts.csproj"/>
     </ItemGroup>
 
 </Project>
