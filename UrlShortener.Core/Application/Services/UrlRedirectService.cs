@@ -1,7 +1,9 @@
 using Microsoft.Extensions.Logging;
+using Polly;
 using UrlShortener.Core.Application.Interfaces;
 using UrlShortener.Core.Infrastructure.Cache;
 using UrlShortener.Core.Infrastructure.Messaging;
+using UrlShortener.Core.Infrastructure.Resilience;
 using UrlShortener.Core.Shared.Utilities;
 
 namespace UrlShortener.Core.Application.Services;
@@ -12,6 +14,7 @@ public class UrlRedirectService : IUrlRedirectService
     private readonly ICacheService _cacheService;
     private readonly IEventPublisher _eventPublisher;
     private readonly ILogger<UrlRedirectService> _logger;
+    private readonly IAsyncPolicy _resiliencePolicy;
 
     public UrlRedirectService(
         IUrlShortenerService urlShortenerService,
@@ -23,6 +26,9 @@ public class UrlRedirectService : IUrlRedirectService
         _cacheService = cacheService;
         _eventPublisher = eventPublisher;
         _logger = logger;
+
+        // Create resilience policy for database operations
+        _resiliencePolicy = ResiliencePolicies.CreateDatabaseResiliencePolicy(logger);
     }
 
     public async Task<string?> ResolveUrlAsync(string hash)
@@ -46,37 +52,43 @@ public class UrlRedirectService : IUrlRedirectService
         // Stale-while-revalidate
         if (cached is { Target: not null, IsFresh: false })
         {
-            // Refresh in background
+            // Refresh in background with resilience
             _ = _cacheService.TryRefreshAsync(lockKey, async () =>
             {
-                var longUrl = await _urlShortenerService.GetLongUrlAsync(hash);
-                if (longUrl != null)
+                return await _resiliencePolicy.ExecuteAsync(async () =>
                 {
-                    await _cacheService.SetAsync(cacheKey, longUrl,
-                        softTtl: TimeSpan.FromMinutes(30),
-                        hardTtl: TimeSpan.FromHours(24));
-                }
-                return longUrl;
+                    var longUrl = await _urlShortenerService.GetLongUrlAsync(hash);
+                    if (longUrl != null)
+                    {
+                        await _cacheService.SetAsync(cacheKey, longUrl,
+                            softTtl: TimeSpan.FromMinutes(30),
+                            hardTtl: TimeSpan.FromHours(24));
+                    }
+                    return longUrl;
+                });
             });
 
             return cached.Target;
         }
 
-        // Cache miss: single-flight pattern
+        // Cache miss: single-flight pattern with resilience
         var lockAcquired = await _cacheService.AcquireLockAsync(lockKey, ttlSeconds: 5);
 
         if (lockAcquired)
         {
             try
             {
-                var longUrl = await _urlShortenerService.GetLongUrlAsync(hash);
-                if (longUrl != null)
+                return await _resiliencePolicy.ExecuteAsync(async () =>
                 {
-                    await _cacheService.SetAsync(cacheKey, longUrl,
-                        softTtl: TimeSpan.FromMinutes(30),
-                        hardTtl: TimeSpan.FromHours(24));
-                }
-                return longUrl;
+                    var longUrl = await _urlShortenerService.GetLongUrlAsync(hash);
+                    if (longUrl != null)
+                    {
+                        await _cacheService.SetAsync(cacheKey, longUrl,
+                            softTtl: TimeSpan.FromMinutes(30),
+                            hardTtl: TimeSpan.FromHours(24));
+                    }
+                    return longUrl;
+                });
             }
             finally
             {
