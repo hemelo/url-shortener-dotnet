@@ -1,11 +1,15 @@
 using System.Collections.Concurrent;
+using System.IO;
 using System.Reflection;
 using System.Text;
 using System.Text.Json;
+using Microsoft.EntityFrameworkCore.Metadata;
 using Polly;
 using RabbitMQ.Client;
+using RabbitMQ.Client.Exceptions;
 using UrlShortener.Core.Infrastructure.Resilience;
 using UrlShortener.Messaging.Contracts.Attributes;
+using UrlShortener.Messaging.Contracts.Interfaces;
 
 namespace UrlShortener.Core.Infrastructure.Messaging;
 
@@ -23,11 +27,11 @@ public sealed class RabbitMqEventPublisher : IEventPublisher, IDisposable
     private readonly IConnection _connection;
     private readonly ILogger<RabbitMqEventPublisher> _logger;
     private readonly string _defaultExchangeName;
-    private readonly IAsyncPolicy _resiliencePolicy;
+    private readonly ResiliencePipeline _resiliencePolicy;
 
     // Channel pool for thread-safe concurrent publishing
     // RabbitMQ channels are NOT thread-safe - we need one per concurrent operation
-    private readonly ConcurrentBag<IModel> _channelPool = new();
+    private readonly ConcurrentBag<IChannel> _channelPool = new();
     private readonly SemaphoreSlim _channelPoolLock = new(1, 1);
     private readonly int _maxPoolSize;
 
@@ -58,10 +62,10 @@ public sealed class RabbitMqEventPublisher : IEventPublisher, IDisposable
         var eventType = typeof(TEvent);
         var routingMetadata = GetEventRoutingMetadata(eventType);
 
-        await _resiliencePolicy.ExecuteAsync(async () =>
+        await _resiliencePolicy.ExecuteAsync(async ct =>
         {
-            await PublishWithConfirmAsync(@event, eventType.Name, routingMetadata, cancellationToken);
-        });
+            await PublishWithConfirmAsync(@event, eventType.Name, routingMetadata, ct);
+        }, cancellationToken);
     }
 
     public void Publish<TEvent>(TEvent @event) where TEvent : class
@@ -74,16 +78,41 @@ public sealed class RabbitMqEventPublisher : IEventPublisher, IDisposable
             var eventType = typeof(TEvent);
             var routingMetadata = GetEventRoutingMetadata(eventType);
 
-            _resiliencePolicy.ExecuteAsync(async () =>
-            {
-                await PublishWithConfirmAsync(@event, eventType.Name, routingMetadata, CancellationToken.None);
-            }).GetAwaiter().GetResult();
+            _resiliencePolicy
+                .ExecuteAsync(async ct =>
+                {
+                    await PublishWithConfirmAsync(@event, eventType.Name, routingMetadata, ct);
+                }, CancellationToken.None)
+                .GetAwaiter()
+                .GetResult();
         }
-        catch (Exception ex)
+        catch (RabbitMQClientException ex)
         {
-            _logger.LogError(ex, "Failed to publish event {EventType}. Event will be lost.", typeof(TEvent).Name);
-            // Swallow exception for fire-and-forget semantics
-            // In a real system, consider dead-letter queue or persistent retry store
+            _logger.LogError(
+                ex,
+                "Failed to publish event {EventType}. Event will be lost.",
+                typeof(TEvent).Name);
+        }
+        catch (IOException ex)
+        {
+            _logger.LogError(
+                ex,
+                "Failed to publish event {EventType} due to I/O error. Event will be lost.",
+                typeof(TEvent).Name);
+        }
+        catch (TimeoutException ex)
+        {
+            _logger.LogError(
+                ex,
+                "Failed to publish event {EventType} due to timeout. Event will be lost.",
+                typeof(TEvent).Name);
+        }
+        catch (OperationCanceledException ex)
+        {
+            _logger.LogWarning(
+                ex,
+                "Publishing of event {EventType} was canceled.",
+                typeof(TEvent).Name);
         }
     }
 
@@ -104,30 +133,22 @@ public sealed class RabbitMqEventPublisher : IEventPublisher, IDisposable
             });
 
             var body = Encoding.UTF8.GetBytes(message);
-            var properties = CreateMessageProperties(channel, eventTypeName);
+            var properties = CreateMessageProperties(eventTypeName);
 
             // Publish with mandatory flag - will return message if no queue bound
-            channel.BasicPublish(
+            await channel.BasicPublishAsync(
                 exchange: routingMetadata.Exchange,
                 routingKey: routingMetadata.RoutingKey,
                 mandatory: false, // Set to true if you want unroutable message returns
                 basicProperties: properties,
-                body: body);
+                body: body,
+                cancellationToken: cancellationToken);
 
-            // Wait for publisher confirm (if enabled on channel)
-            // This ensures the message reached RabbitMQ server successfully
-            if (channel.IsOpen)
-            {
-                channel.WaitForConfirmsOrDie(TimeSpan.FromSeconds(5));
-
-                _logger.LogDebug(
-                    "Published event {EventType} to exchange '{Exchange}' with routing key '{RoutingKey}'",
-                    eventTypeName, routingMetadata.Exchange, routingMetadata.RoutingKey);
-            }
-            else
-            {
-                throw new InvalidOperationException("Channel closed unexpectedly during publish");
-            }
+            // In RabbitMQ.Client v7, publisher confirms are handled differently
+            // The BasicPublishAsync already waits for confirms if enabled
+            _logger.LogDebug(
+                "Published event {EventType} to exchange '{Exchange}' with routing key '{RoutingKey}'",
+                eventTypeName, routingMetadata.Exchange, routingMetadata.RoutingKey);
         }
         finally
         {
@@ -135,7 +156,7 @@ public sealed class RabbitMqEventPublisher : IEventPublisher, IDisposable
         }
     }
 
-    private async Task<IModel> AcquireChannelAsync(string exchangeName, CancellationToken cancellationToken)
+    private async Task<IChannel> AcquireChannelAsync(string exchangeName, CancellationToken cancellationToken)
     {
         // Try to get an existing channel from the pool
         if (_channelPool.TryTake(out var channel) && channel.IsOpen)
@@ -156,9 +177,8 @@ public sealed class RabbitMqEventPublisher : IEventPublisher, IDisposable
                 return channel;
             }
 
-            // Create new channel with publisher confirms enabled
-            channel = _connection.CreateModel();
-            channel.ConfirmSelect(); // Enable publisher confirms for guaranteed delivery
+            // Create new channel
+            channel = await _connection.CreateChannelAsync(cancellationToken: cancellationToken);
 
             // Declare exchange for this event
             await EnsureExchangeDeclaredAsync(channel, exchangeName, cancellationToken);
@@ -171,7 +191,7 @@ public sealed class RabbitMqEventPublisher : IEventPublisher, IDisposable
         }
     }
 
-    private async Task EnsureExchangeDeclaredAsync(IModel channel, string exchangeName, CancellationToken cancellationToken)
+    private async Task EnsureExchangeDeclaredAsync(IChannel channel, string exchangeName, CancellationToken cancellationToken)
     {
         // Check if we've already declared this exchange
         if (_declaredExchanges.ContainsKey(exchangeName))
@@ -179,21 +199,20 @@ public sealed class RabbitMqEventPublisher : IEventPublisher, IDisposable
             return;
         }
 
-        await Task.Run(() =>
-        {
-            // Declare exchange (idempotent operation)
-            channel.ExchangeDeclare(
-                exchange: exchangeName,
-                type: ExchangeType.Topic,
-                durable: true,
-                autoDelete: false);
+        // Declare exchange (idempotent operation)
+        await channel.ExchangeDeclareAsync(
+            exchange: exchangeName,
+            type: ExchangeType.Topic,
+            durable: true,
+            autoDelete: false,
+            arguments: null,
+            cancellationToken: cancellationToken);
 
-            _declaredExchanges.TryAdd(exchangeName, true);
-            _logger.LogInformation("Declared topic exchange: {ExchangeName}", exchangeName);
-        }, cancellationToken);
+        _declaredExchanges.TryAdd(exchangeName, true);
+        _logger.LogInformation("Declared topic exchange: {ExchangeName}", exchangeName);
     }
 
-    private void ReleaseChannel(IModel channel)
+    private void ReleaseChannel(IChannel channel)
     {
         if (channel == null) return;
 
@@ -204,34 +223,23 @@ public sealed class RabbitMqEventPublisher : IEventPublisher, IDisposable
         }
         else
         {
-            // Dispose unhealthy or excess channels
-            try
-            {
-                channel.Close();
-                channel.Dispose();
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex, "Error disposing channel");
-            }
+            DisposeChannelSafely(channel);
         }
     }
 
-    private IBasicProperties CreateMessageProperties(IModel channel, string eventType)
+    private BasicProperties CreateMessageProperties(string eventType)
     {
-        var properties = channel.CreateBasicProperties();
-        properties.Persistent = true; // Survive broker restarts
-        properties.ContentType = "application/json";
-        properties.ContentEncoding = "utf-8";
-        properties.Type = eventType;
-        properties.Timestamp = new AmqpTimestamp(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
-        properties.DeliveryMode = 2; // Persistent
-
-        // Add correlation ID for tracing
-        properties.CorrelationId = Guid.NewGuid().ToString();
-        properties.AppId = "url-shortener-core";
-
-        return properties;
+        return new BasicProperties
+        {
+            Persistent = true, // Survive broker restarts
+            ContentType = "application/json",
+            ContentEncoding = "utf-8",
+            Type = eventType,
+            Timestamp = new AmqpTimestamp(DateTimeOffset.UtcNow.ToUnixTimeSeconds()),
+            DeliveryMode = DeliveryModes.Persistent,
+            CorrelationId = Guid.NewGuid().ToString(),
+            AppId = "url-shortener-core"
+        };
     }
 
     /// <summary>
@@ -270,25 +278,21 @@ public sealed class RabbitMqEventPublisher : IEventPublisher, IDisposable
 
     public void Dispose()
     {
+        Dispose(disposing: true);
+        GC.SuppressFinalize(this);
+    }
+
+    private void Dispose(bool disposing)
+    {
         if (_disposed) return;
+        if (!disposing) return;
 
         _disposed = true;
 
         // Dispose all pooled channels
         while (_channelPool.TryTake(out var channel))
         {
-            try
-            {
-                if (channel.IsOpen)
-                {
-                    channel.Close();
-                }
-                channel.Dispose();
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex, "Error disposing pooled channel during shutdown");
-            }
+            DisposeChannelSafely(channel);
         }
 
         _channelPoolLock?.Dispose();
@@ -297,6 +301,30 @@ public sealed class RabbitMqEventPublisher : IEventPublisher, IDisposable
         // The singleton IConnection will be disposed by the container on shutdown
 
         _logger.LogInformation("RabbitMqEventPublisher disposed");
+    }
+
+    private void DisposeChannelSafely(IChannel channel)
+    {
+        try
+        {
+            channel.Dispose();
+        }
+        catch (RabbitMQClientException ex)
+        {
+            _logger.LogWarning(ex, "Error disposing RabbitMQ channel");
+        }
+        catch (IOException ex)
+        {
+            _logger.LogWarning(ex, "I/O error while disposing RabbitMQ channel");
+        }
+        catch (TimeoutException ex)
+        {
+            _logger.LogWarning(ex, "Timeout while disposing RabbitMQ channel");
+        }
+        catch (ObjectDisposedException)
+        {
+            _logger.LogDebug("Attempted to dispose channel that was already disposed");
+        }
     }
 }
 

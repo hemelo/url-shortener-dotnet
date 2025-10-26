@@ -16,7 +16,7 @@ public class UrlShortenerService : IUrlShortenerService
     private readonly AppDbContext _dbContext;
     private readonly IConfiguration _configuration;
     private readonly ILogger<UrlShortenerService> _logger;
-    private readonly IAsyncPolicy _resiliencePolicy;
+    private readonly ResiliencePipeline _resiliencePolicy;
 
     public UrlShortenerService(
         AppDbContext dbContext,
@@ -45,7 +45,9 @@ public class UrlShortenerService : IUrlShortenerService
 
         try
         {
-            return await _resiliencePolicy.ExecuteAsync(async () =>
+            (UrlCreateResponse? Response, ErrorResponse? Error) result = default;
+
+            await _resiliencePolicy.ExecuteAsync(async ct =>
             {
                 // Check for existing URL mapping to avoid duplicates
                 var existing = await _dbContext.Urls
@@ -55,7 +57,8 @@ public class UrlShortenerService : IUrlShortenerService
                 if (existing != null)
                 {
                     _logger.LogInformation("Returning existing short URL for {LongUrl}", request.LongUrl);
-                    return (new UrlCreateResponse($"{shortDomain}/{existing.HashValue}"), null);
+                    result = (new UrlCreateResponse($"{shortDomain}/{existing.HashValue}"), null);
+                    return;
                 }
 
                 // Generate a random ID using timestamp + random to avoid collisions
@@ -63,7 +66,7 @@ public class UrlShortenerService : IUrlShortenerService
                 // This gives us a 64-bit ID with excellent collision resistance
                 var timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
                 var random = Random.Shared.Next(0, 1 << 22); // 22 bits of randomness
-                var id = (timestamp << 22) | random;
+                var id = (timestamp << 22) | (long)random;
 
                 var hashValue = Base62Encoder.Encode(id);
 
@@ -83,8 +86,10 @@ public class UrlShortenerService : IUrlShortenerService
                 await _dbContext.SaveChangesAsync();
 
                 _logger.LogInformation("Created short URL {Hash} for {LongUrl}", hashValue, request.LongUrl);
-                return (new UrlCreateResponse($"{shortDomain}/{hashValue}"), null);
-            });
+                result = (new UrlCreateResponse($"{shortDomain}/{hashValue}"), null);
+            }, CancellationToken.None);
+
+            return result;
         }
         catch (Exception ex)
         {
@@ -95,13 +100,17 @@ public class UrlShortenerService : IUrlShortenerService
 
     public async Task<string?> GetLongUrlAsync(string hash)
     {
-        return await _resiliencePolicy.ExecuteAsync(async () =>
+        string? result = null;
+
+        await _resiliencePolicy.ExecuteAsync(async ct =>
         {
             var entity = await _dbContext.Urls
                 .AsNoTracking()
                 .FirstOrDefaultAsync(u => u.HashValue == hash);
 
-            return entity?.LongUrl;
-        });
+            result = entity?.LongUrl;
+        }, CancellationToken.None);
+
+        return result;
     }
 }

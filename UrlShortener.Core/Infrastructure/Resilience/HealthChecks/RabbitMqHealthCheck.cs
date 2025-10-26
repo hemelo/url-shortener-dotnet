@@ -9,7 +9,7 @@ public class RabbitMqHealthCheck : IHealthCheck
 {
     private readonly IConnection _connection;
     private readonly ILogger<RabbitMqHealthCheck> _logger;
-    private readonly IAsyncPolicy _retryPolicy;
+    private readonly ResiliencePipeline _retryPolicy;
 
     public RabbitMqHealthCheck(IConnection connection, ILogger<RabbitMqHealthCheck> logger)
     {
@@ -24,11 +24,11 @@ public class RabbitMqHealthCheck : IHealthCheck
     {
         try
         {
-            return await _retryPolicy.ExecuteAsync(async () =>
+            return await _retryPolicy.ExecuteAsync(async ct =>
             {
                 if (_connection.IsOpen)
                 {
-                    using var channel = _connection.CreateModel();
+                    await using var channel = await _connection.CreateChannelAsync(cancellationToken: ct);
                     if (channel.IsOpen)
                     {
                         var data = new Dictionary<string, object>
@@ -41,7 +41,7 @@ public class RabbitMqHealthCheck : IHealthCheck
                 }
 
                 return HealthCheckResult.Unhealthy("RabbitMQ connection is closed");
-            });
+            }, cancellationToken);
         }
         catch (Exception ex)
         {

@@ -9,7 +9,7 @@ public class RedisHealthCheck : IHealthCheck
 {
     private readonly IConnectionMultiplexer _redis;
     private readonly ILogger<RedisHealthCheck> _logger;
-    private readonly IAsyncPolicy _retryPolicy;
+    private readonly ResiliencePipeline _retryPolicy;
 
     public RedisHealthCheck(IConnectionMultiplexer redis, ILogger<RedisHealthCheck> logger)
     {
@@ -17,15 +17,19 @@ public class RedisHealthCheck : IHealthCheck
         _logger = logger;
 
         // Light retry policy for health checks
-        _retryPolicy = Policy
-            .Handle<Exception>()
-            .WaitAndRetryAsync(
-                retryCount: 2,
-                sleepDurationProvider: retryAttempt => TimeSpan.FromMilliseconds(100 * retryAttempt),
-                onRetry: (ex, delay, retry, ctx) =>
+        _retryPolicy = new ResiliencePipelineBuilder()
+            .AddRetry(new Polly.Retry.RetryStrategyOptions
+            {
+                ShouldHandle = new PredicateBuilder().Handle<Exception>(),
+                MaxRetryAttempts = 2,
+                Delay = TimeSpan.FromMilliseconds(100),
+                OnRetry = args =>
                 {
-                    logger.LogWarning(ex, "Redis health check retry {Retry}", retry);
-                });
+                    logger.LogWarning(args.Outcome.Exception, "Redis health check retry {Retry}", args.AttemptNumber);
+                    return ValueTask.CompletedTask;
+                }
+            })
+            .Build();
     }
 
     public async Task<HealthCheckResult> CheckHealthAsync(
@@ -34,7 +38,7 @@ public class RedisHealthCheck : IHealthCheck
     {
         try
         {
-            return await _retryPolicy.ExecuteAsync(async () =>
+            return await _retryPolicy.ExecuteAsync(async ct =>
             {
                 var db = _redis.GetDatabase();
                 var ping = await db.PingAsync();
@@ -56,7 +60,7 @@ public class RedisHealthCheck : IHealthCheck
                 }
 
                 return HealthCheckResult.Unhealthy("Redis is very slow", data: data);
-            });
+            }, cancellationToken);
         }
         catch (Exception ex)
         {

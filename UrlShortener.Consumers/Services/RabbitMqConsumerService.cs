@@ -21,8 +21,8 @@ public class RabbitMqConsumerService : BackgroundService
     private readonly IConnection _connection;
     private readonly ConsumerQueueOptions _queueConfig;
     private readonly string _exchangeName;
-    private IModel? _channel;
-    private readonly IAsyncPolicy _retryPolicy;
+    private IChannel? _channel;
+    private readonly ResiliencePipeline _retryPolicy;
 
     public RabbitMqConsumerService(
         IServiceProvider serviceProvider,
@@ -46,49 +46,50 @@ public class RabbitMqConsumerService : BackgroundService
         stoppingToken.Register(() => _logger.LogInformation(
             "RabbitMQ consumer for queue {QueueName} is stopping", _queueConfig.QueueName));
 
-        _channel = _connection.CreateModel();
+        _channel = await _connection.CreateChannelAsync(cancellationToken: stoppingToken);
 
         // Configure QoS - process messages in batches for better throughput
-        _channel.BasicQos(prefetchSize: 0, prefetchCount: (ushort)_queueConfig.PrefetchCount, global: false);
+        await _channel.BasicQosAsync(prefetchSize: 0, prefetchCount: (ushort)_queueConfig.PrefetchCount, global: false, cancellationToken: stoppingToken);
 
         // Declare queue with durability and dead-letter exchange for failed messages
         var deadLetterExchange = $"{_exchangeName}.dlx";
         var deadLetterQueue = $"{_queueConfig.QueueName}.dlq";
 
-        _channel.ExchangeDeclare(deadLetterExchange, ExchangeType.Direct, durable: true);
-        _channel.QueueDeclare(deadLetterQueue, durable: true, exclusive: false, autoDelete: false);
-        _channel.QueueBind(deadLetterQueue, deadLetterExchange, "");
+        await _channel.ExchangeDeclareAsync(deadLetterExchange, ExchangeType.Direct, durable: true, autoDelete: false, arguments: null, cancellationToken: stoppingToken);
+        await _channel.QueueDeclareAsync(deadLetterQueue, durable: true, exclusive: false, autoDelete: false, arguments: null, cancellationToken: stoppingToken);
+        await _channel.QueueBindAsync(deadLetterQueue, deadLetterExchange, "", arguments: null, cancellationToken: stoppingToken);
 
-        var queueArgs = new Dictionary<string, object>
+        var queueArgs = new Dictionary<string, object?>
         {
             { "x-dead-letter-exchange", deadLetterExchange },
             { "x-queue-type", "quorum" } // Use quorum queues for better reliability
         };
 
-        _channel.QueueDeclare(
+        await _channel.QueueDeclareAsync(
             queue: _queueConfig.QueueName,
             durable: true,
             exclusive: false,
             autoDelete: false,
-            arguments: queueArgs);
+            arguments: queueArgs,
+            cancellationToken: stoppingToken);
 
         // Bind to the configured routing key
-        _channel.QueueBind(_queueConfig.QueueName, _exchangeName, _queueConfig.RoutingKey);
+        await _channel.QueueBindAsync(_queueConfig.QueueName, _exchangeName, _queueConfig.RoutingKey, arguments: null, cancellationToken: stoppingToken);
 
         var consumer = new AsyncEventingBasicConsumer(_channel);
-        consumer.Received += async (model, ea) =>
+        consumer.ReceivedAsync += async (model, ea) =>
         {
             var retryCount = GetRetryCount(ea);
 
             try
             {
                 // Execute with retry policy for transient errors
-                await _retryPolicy.ExecuteAsync(async () =>
+                await _retryPolicy.ExecuteAsync(async ct =>
                 {
-                    await ProcessMessageAsync(ea, stoppingToken);
-                });
+                    await ProcessMessageAsync(ea, ct);
+                }, stoppingToken);
 
-                _channel.BasicAck(ea.DeliveryTag, multiple: false);
+                await _channel.BasicAckAsync(ea.DeliveryTag, multiple: false, cancellationToken: stoppingToken);
             }
             catch (Exception ex)
             {
@@ -96,7 +97,7 @@ public class RabbitMqConsumerService : BackgroundService
             }
         };
 
-        _channel.BasicConsume(queue: _queueConfig.QueueName, autoAck: false, consumer: consumer);
+        await _channel.BasicConsumeAsync(queue: _queueConfig.QueueName, autoAck: false, consumer: consumer, cancellationToken: stoppingToken);
 
         _logger.LogInformation(
             "RabbitMQ consumer started. Queue: {Queue}, RoutingKey: {RoutingKey}, EventType: {EventType}, PrefetchCount: {PrefetchCount}",
@@ -209,30 +210,34 @@ public class RabbitMqConsumerService : BackgroundService
                 // If shutdown is requested during delay, still nack the message so it can be reprocessed
                 _logger.LogInformation(
                     "Shutdown requested during retry delay. Message will be negatively acknowledged for reprocessing");
-                _channel!.BasicNack(ea.DeliveryTag, multiple: false, requeue: true);
+                await _channel!.BasicNackAsync(ea.DeliveryTag, multiple: false, requeue: true, cancellationToken: CancellationToken.None);
                 return;
             }
 
             // Requeue the message with updated retry count
-            var newHeaders = new Dictionary<string, object>(ea.BasicProperties.Headers ?? new Dictionary<string, object>())
+            var newHeaders = new Dictionary<string, object?>(ea.BasicProperties.Headers ?? new Dictionary<string, object?>())
             {
                 ["x-retry-count"] = retryCount + 1
             };
 
-            var properties = _channel!.CreateBasicProperties();
-            properties.Headers = newHeaders;
-            properties.Persistent = true;
-            properties.ContentType = ea.BasicProperties.ContentType;
-            properties.Type = ea.BasicProperties.Type;
+            var properties = new BasicProperties
+            {
+                Headers = newHeaders,
+                Persistent = true,
+                ContentType = ea.BasicProperties.ContentType,
+                Type = ea.BasicProperties.Type
+            };
 
-            _channel.BasicPublish(
+            await _channel!.BasicPublishAsync(
                 exchange: _exchangeName,
                 routingKey: ea.RoutingKey,
+                mandatory: false,
                 basicProperties: properties,
-                body: ea.Body);
+                body: ea.Body,
+                cancellationToken: cancellationToken);
 
             // Acknowledge original message
-            _channel.BasicAck(ea.DeliveryTag, multiple: false);
+            await _channel.BasicAckAsync(ea.DeliveryTag, multiple: false, cancellationToken: cancellationToken);
         }
         else
         {
@@ -243,7 +248,7 @@ public class RabbitMqConsumerService : BackgroundService
                 _queueConfig.QueueName,
                 _queueConfig.MaxRetryAttempts);
 
-            _channel!.BasicNack(ea.DeliveryTag, multiple: false, requeue: false);
+            await _channel!.BasicNackAsync(ea.DeliveryTag, multiple: false, requeue: false, cancellationToken: cancellationToken);
         }
     }
 
@@ -271,7 +276,6 @@ public class RabbitMqConsumerService : BackgroundService
 
     public override void Dispose()
     {
-        _channel?.Close();
         _channel?.Dispose();
         base.Dispose();
     }

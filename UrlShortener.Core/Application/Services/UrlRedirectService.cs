@@ -5,6 +5,8 @@ using UrlShortener.Core.Infrastructure.Cache;
 using UrlShortener.Core.Infrastructure.Messaging;
 using UrlShortener.Core.Infrastructure.Resilience;
 using UrlShortener.Core.Shared.Utilities;
+using UrlShortener.Messaging.Contracts.Events;
+using UrlShortener.Messaging.Contracts.Interfaces;
 
 namespace UrlShortener.Core.Application.Services;
 
@@ -14,7 +16,7 @@ public class UrlRedirectService : IUrlRedirectService
     private readonly ICacheService _cacheService;
     private readonly IEventPublisher _eventPublisher;
     private readonly ILogger<UrlRedirectService> _logger;
-    private readonly IAsyncPolicy _resiliencePolicy;
+    private readonly ResiliencePipeline _resiliencePolicy;
 
     public UrlRedirectService(
         IUrlShortenerService urlShortenerService,
@@ -55,17 +57,18 @@ public class UrlRedirectService : IUrlRedirectService
             // Refresh in background with resilience
             _ = _cacheService.TryRefreshAsync(lockKey, async () =>
             {
-                return await _resiliencePolicy.ExecuteAsync(async () =>
+                string? longUrl = null;
+                await _resiliencePolicy.ExecuteAsync(async ct =>
                 {
-                    var longUrl = await _urlShortenerService.GetLongUrlAsync(hash);
+                    longUrl = await _urlShortenerService.GetLongUrlAsync(hash);
                     if (longUrl != null)
                     {
                         await _cacheService.SetAsync(cacheKey, longUrl,
                             softTtl: TimeSpan.FromMinutes(30),
                             hardTtl: TimeSpan.FromHours(24));
                     }
-                    return longUrl;
-                });
+                }, CancellationToken.None);
+                return longUrl;
             });
 
             return cached.Target;
@@ -78,17 +81,18 @@ public class UrlRedirectService : IUrlRedirectService
         {
             try
             {
-                return await _resiliencePolicy.ExecuteAsync(async () =>
+                string? longUrl = null;
+                await _resiliencePolicy.ExecuteAsync(async ct =>
                 {
-                    var longUrl = await _urlShortenerService.GetLongUrlAsync(hash);
+                    longUrl = await _urlShortenerService.GetLongUrlAsync(hash);
                     if (longUrl != null)
                     {
                         await _cacheService.SetAsync(cacheKey, longUrl,
                             softTtl: TimeSpan.FromMinutes(30),
                             hardTtl: TimeSpan.FromHours(24));
                     }
-                    return longUrl;
-                });
+                }, CancellationToken.None);
+                return longUrl;
             }
             finally
             {
@@ -113,7 +117,7 @@ public class UrlRedirectService : IUrlRedirectService
         {
             try
             {
-                _eventPublisher.Publish(new Domain.Events.UrlClickedEvent
+                _eventPublisher.Publish(new UrlClickedEvent
                 {
                     Hash = hash,
                     IpAddress = "N/A", // Will be set by endpoint

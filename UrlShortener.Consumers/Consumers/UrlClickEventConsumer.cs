@@ -14,7 +14,7 @@ public class UrlClickEventConsumer : IEventConsumer<UrlClickedEvent>
 {
     private readonly IDbContextFactory<Infrastructure.Data.AppDbContext> _dbContextFactory;
     private readonly ILogger<UrlClickEventConsumer> _logger;
-    private readonly IAsyncPolicy _resiliencePolicy;
+    private readonly ResiliencePipeline _resiliencePolicy;
 
     public UrlClickEventConsumer(
         IDbContextFactory<Infrastructure.Data.AppDbContext> dbContextFactory,
@@ -29,11 +29,11 @@ public class UrlClickEventConsumer : IEventConsumer<UrlClickedEvent>
 
     public async Task HandleAsync(UrlClickedEvent @event, CancellationToken cancellationToken = default)
     {
-        await _resiliencePolicy.ExecuteAsync(async () =>
+        await _resiliencePolicy.ExecuteAsync(async ct =>
         {
             try
             {
-                await using var dbContext = await _dbContextFactory.CreateDbContextAsync(cancellationToken);
+                await using var dbContext = await _dbContextFactory.CreateDbContextAsync(ct);
 
                 // Use raw SQL for better performance - single UPDATE query
                 var rowsAffected = await dbContext.Database.ExecuteSqlRawAsync(
@@ -59,6 +59,6 @@ public class UrlClickEventConsumer : IEventConsumer<UrlClickedEvent>
                     @event.Hash);
                 throw; // Re-throw to trigger retry policy
             }
-        });
+        }, cancellationToken);
     }
 }

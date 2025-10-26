@@ -6,7 +6,7 @@ using Polly.Timeout;
 namespace UrlShortener.Consumers.Infrastructure.Resilience;
 
 /// <summary>
-/// Centralized resilience policies using Polly for retry, circuit breaker, and timeout
+/// Centralized resilience policies using Polly v8 for retry, circuit breaker, and timeout
 /// </summary>
 public static class ResiliencePolicies
 {
@@ -14,162 +14,201 @@ public static class ResiliencePolicies
     /// Exponential backoff retry policy for database operations
     /// Retries: 3 times with exponential backoff (2^retry * 100ms)
     /// </summary>
-    public static AsyncRetryPolicy CreateDatabaseRetryPolicy(ILogger logger)
+    public static ResiliencePipeline CreateDatabaseRetryPolicy(ILogger logger)
     {
-        return Policy
-            .Handle<Exception>(ex => IsTransientDatabaseError(ex))
-            .WaitAndRetryAsync(
-                retryCount: 3,
-                sleepDurationProvider: retryAttempt =>
-                    TimeSpan.FromMilliseconds(Math.Pow(2, retryAttempt) * 100),
-                onRetry: (exception, timeSpan, retryCount, context) =>
+        return new ResiliencePipelineBuilder()
+            .AddRetry(new RetryStrategyOptions
+            {
+                ShouldHandle = new PredicateBuilder().Handle<Exception>(IsTransientDatabaseError),
+                MaxRetryAttempts = 3,
+                BackoffType = DelayBackoffType.Exponential,
+                Delay = TimeSpan.FromMilliseconds(100),
+                OnRetry = args =>
                 {
                     logger.LogWarning(
-                        exception,
-                        "Database operation failed. Retry {RetryCount} after {Delay}ms. Context: {Context}",
-                        retryCount,
-                        timeSpan.TotalMilliseconds,
-                        context.OperationKey);
-                });
+                        args.Outcome.Exception,
+                        "Database operation failed. Retry {RetryCount} after {Delay}ms",
+                        args.AttemptNumber,
+                        args.RetryDelay.TotalMilliseconds);
+                    return ValueTask.CompletedTask;
+                }
+            })
+            .Build();
     }
 
     /// <summary>
     /// Circuit breaker for database operations
     /// Opens after 5 consecutive failures, stays open for 30 seconds
     /// </summary>
-    public static AsyncCircuitBreakerPolicy CreateDatabaseCircuitBreakerPolicy(ILogger logger)
+    public static ResiliencePipeline CreateDatabaseCircuitBreakerPolicy(ILogger logger)
     {
-        return Policy
-            .Handle<Exception>(ex => IsTransientDatabaseError(ex))
-            .CircuitBreakerAsync(
-                exceptionsAllowedBeforeBreaking: 5,
-                durationOfBreak: TimeSpan.FromSeconds(30),
-                onBreak: (exception, duration) =>
+        return new ResiliencePipelineBuilder()
+            .AddCircuitBreaker(new CircuitBreakerStrategyOptions
+            {
+                ShouldHandle = new PredicateBuilder().Handle<Exception>(IsTransientDatabaseError),
+                FailureRatio = 1.0,
+                MinimumThroughput = 5,
+                BreakDuration = TimeSpan.FromSeconds(30),
+                OnOpened = args =>
                 {
                     logger.LogError(
-                        exception,
+                        args.Outcome.Exception,
                         "Database circuit breaker opened for {Duration}s",
-                        duration.TotalSeconds);
+                        args.BreakDuration.TotalSeconds);
+                    return ValueTask.CompletedTask;
                 },
-                onReset: () =>
+                OnClosed = args =>
                 {
                     logger.LogInformation("Database circuit breaker reset");
+                    return ValueTask.CompletedTask;
                 },
-                onHalfOpen: () =>
+                OnHalfOpened = args =>
                 {
                     logger.LogInformation("Database circuit breaker half-open, testing...");
-                });
+                    return ValueTask.CompletedTask;
+                }
+            })
+            .Build();
     }
 
     /// <summary>
     /// Exponential backoff retry policy for RabbitMQ operations
     /// Retries: 5 times with exponential backoff + jitter
     /// </summary>
-    public static AsyncRetryPolicy CreateRabbitMqRetryPolicy(ILogger logger)
+    public static ResiliencePipeline CreateRabbitMqRetryPolicy(ILogger logger)
     {
-        var jitterer = new Random();
-
-        return Policy
-            .Handle<Exception>(ex => IsTransientMessagingError(ex))
-            .WaitAndRetryAsync(
-                retryCount: 5,
-                sleepDurationProvider: retryAttempt =>
-                {
-                    // Exponential backoff with jitter: 2^retry * 200ms + random(0-100ms)
-                    var exponentialDelay = TimeSpan.FromMilliseconds(Math.Pow(2, retryAttempt) * 200);
-                    var jitter = TimeSpan.FromMilliseconds(jitterer.Next(0, 100));
-                    return exponentialDelay + jitter;
-                },
-                onRetry: (exception, timeSpan, retryCount, context) =>
+        return new ResiliencePipelineBuilder()
+            .AddRetry(new RetryStrategyOptions
+            {
+                ShouldHandle = new PredicateBuilder().Handle<Exception>(IsTransientMessagingError),
+                MaxRetryAttempts = 5,
+                BackoffType = DelayBackoffType.Exponential,
+                Delay = TimeSpan.FromMilliseconds(200),
+                UseJitter = true,
+                OnRetry = args =>
                 {
                     logger.LogWarning(
-                        exception,
+                        args.Outcome.Exception,
                         "RabbitMQ operation failed. Retry {RetryCount} after {Delay}ms",
-                        retryCount,
-                        timeSpan.TotalMilliseconds);
-                });
+                        args.AttemptNumber,
+                        args.RetryDelay.TotalMilliseconds);
+                    return ValueTask.CompletedTask;
+                }
+            })
+            .Build();
     }
 
     /// <summary>
     /// Circuit breaker for RabbitMQ operations
     /// Opens after 10 consecutive failures, stays open for 60 seconds
     /// </summary>
-    public static AsyncCircuitBreakerPolicy CreateRabbitMqCircuitBreakerPolicy(ILogger logger)
+    public static ResiliencePipeline CreateRabbitMqCircuitBreakerPolicy(ILogger logger)
     {
-        return Policy
-            .Handle<Exception>(ex => IsTransientMessagingError(ex))
-            .CircuitBreakerAsync(
-                exceptionsAllowedBeforeBreaking: 10,
-                durationOfBreak: TimeSpan.FromSeconds(60),
-                onBreak: (exception, duration) =>
+        return new ResiliencePipelineBuilder()
+            .AddCircuitBreaker(new CircuitBreakerStrategyOptions
+            {
+                ShouldHandle = new PredicateBuilder().Handle<Exception>(IsTransientMessagingError),
+                FailureRatio = 1.0,
+                MinimumThroughput = 10,
+                BreakDuration = TimeSpan.FromSeconds(60),
+                OnOpened = args =>
                 {
                     logger.LogError(
-                        exception,
+                        args.Outcome.Exception,
                         "RabbitMQ circuit breaker opened for {Duration}s",
-                        duration.TotalSeconds);
+                        args.BreakDuration.TotalSeconds);
+                    return ValueTask.CompletedTask;
                 },
-                onReset: () =>
+                OnClosed = args =>
                 {
                     logger.LogInformation("RabbitMQ circuit breaker reset");
+                    return ValueTask.CompletedTask;
                 },
-                onHalfOpen: () =>
+                OnHalfOpened = args =>
                 {
                     logger.LogInformation("RabbitMQ circuit breaker half-open, testing...");
-                });
+                    return ValueTask.CompletedTask;
+                }
+            })
+            .Build();
     }
 
     /// <summary>
-    /// Timeout policy for HTTP operations
+    /// Timeout policy for operations
     /// </summary>
-    public static AsyncTimeoutPolicy CreateTimeoutPolicy(TimeSpan timeout)
+    public static ResiliencePipeline CreateTimeoutPolicy(TimeSpan timeout)
     {
-        return Policy.TimeoutAsync(timeout, TimeoutStrategy.Optimistic);
+        return new ResiliencePipelineBuilder()
+            .AddTimeout(new TimeoutStrategyOptions
+            {
+                Timeout = timeout
+            })
+            .Build();
     }
 
     /// <summary>
     /// Combined policy: Retry -> Circuit Breaker -> Timeout
     /// Recommended for critical operations
     /// </summary>
-    public static IAsyncPolicy CreateDatabaseResiliencePolicy(ILogger logger)
+    public static ResiliencePipeline CreateDatabaseResiliencePolicy(ILogger logger)
     {
-        var retry = CreateDatabaseRetryPolicy(logger);
-        var circuitBreaker = CreateDatabaseCircuitBreakerPolicy(logger);
-        var timeout = CreateTimeoutPolicy(TimeSpan.FromSeconds(10));
-
-        return Policy.WrapAsync(retry, circuitBreaker, timeout);
+        return new ResiliencePipelineBuilder()
+            .AddRetry(new RetryStrategyOptions
+            {
+                ShouldHandle = new PredicateBuilder().Handle<Exception>(IsTransientDatabaseError),
+                MaxRetryAttempts = 3,
+                BackoffType = DelayBackoffType.Exponential,
+                Delay = TimeSpan.FromMilliseconds(100),
+                OnRetry = args =>
+                {
+                    logger.LogWarning(
+                        args.Outcome.Exception,
+                        "Database operation failed. Retry {RetryCount} after {Delay}ms",
+                        args.AttemptNumber,
+                        args.RetryDelay.TotalMilliseconds);
+                    return ValueTask.CompletedTask;
+                }
+            })
+            .AddCircuitBreaker(new CircuitBreakerStrategyOptions
+            {
+                ShouldHandle = new PredicateBuilder().Handle<Exception>(IsTransientDatabaseError),
+                FailureRatio = 1.0,
+                MinimumThroughput = 5,
+                BreakDuration = TimeSpan.FromSeconds(30)
+            })
+            .AddTimeout(new TimeoutStrategyOptions
+            {
+                Timeout = TimeSpan.FromSeconds(10)
+            })
+            .Build();
     }
 
     /// <summary>
     /// Combined policy for messaging operations
     /// </summary>
-    public static IAsyncPolicy CreateMessagingResiliencePolicy(ILogger logger)
+    public static ResiliencePipeline CreateMessagingResiliencePolicy(ILogger logger)
     {
-        var retry = CreateRabbitMqRetryPolicy(logger);
-        var circuitBreaker = CreateRabbitMqCircuitBreakerPolicy(logger);
-        var timeout = CreateTimeoutPolicy(TimeSpan.FromSeconds(5));
-
-        return Policy.WrapAsync(retry, circuitBreaker, timeout);
-    }
-
-    /// <summary>
-    /// Fallback policy that executes a fallback action on failure
-    /// </summary>
-    public static AsyncFallbackPolicy<T> CreateFallbackPolicy<T>(
-        Func<CancellationToken, Task<T>> fallbackAction,
-        ILogger logger)
-    {
-        return Policy<T>
-            .Handle<Exception>()
-            .FallbackAsync(
-                fallbackAction: fallbackAction,
-                onFallbackAsync: (result, context) =>
-                {
-                    logger.LogWarning(
-                        result.Exception,
-                        "Executing fallback for operation: {Operation}",
-                        context.OperationKey);
-                    return Task.CompletedTask;
-                });
+        return new ResiliencePipelineBuilder()
+            .AddRetry(new RetryStrategyOptions
+            {
+                ShouldHandle = new PredicateBuilder().Handle<Exception>(IsTransientMessagingError),
+                MaxRetryAttempts = 5,
+                BackoffType = DelayBackoffType.Exponential,
+                Delay = TimeSpan.FromMilliseconds(200),
+                UseJitter = true
+            })
+            .AddCircuitBreaker(new CircuitBreakerStrategyOptions
+            {
+                ShouldHandle = new PredicateBuilder().Handle<Exception>(IsTransientMessagingError),
+                FailureRatio = 1.0,
+                MinimumThroughput = 10,
+                BreakDuration = TimeSpan.FromSeconds(60)
+            })
+            .AddTimeout(new TimeoutStrategyOptions
+            {
+                Timeout = TimeSpan.FromSeconds(5)
+            })
+            .Build();
     }
 
     // Helper methods to identify transient errors

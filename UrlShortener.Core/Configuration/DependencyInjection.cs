@@ -13,6 +13,7 @@ using UrlShortener.Core.Infrastructure.Cache;
 using UrlShortener.Core.Infrastructure.Data;
 using UrlShortener.Core.Infrastructure.Messaging;
 using UrlShortener.Core.Infrastructure.Resilience.HealthChecks;
+using UrlShortener.Messaging.Contracts.Interfaces;
 
 namespace UrlShortener.Core.Configuration;
 
@@ -56,14 +57,13 @@ public static class DependencyInjection
             Port = rabbitMqPort,
             UserName = rabbitMqUser,
             Password = rabbitMqPass,
-            DispatchConsumersAsync = true, // Enable async consumers
             AutomaticRecoveryEnabled = true, // Auto-reconnect on connection failures
             NetworkRecoveryInterval = TimeSpan.FromSeconds(10),
             RequestedHeartbeat = TimeSpan.FromSeconds(60), // Detect dead connections
             ContinuationTimeout = TimeSpan.FromSeconds(20) // Timeout for async operations
         };
 
-        var connection = factory.CreateConnection("url-shortener-core-publisher");
+        var connection = factory.CreateConnectionAsync("url-shortener-core-publisher").GetAwaiter().GetResult();
         services.AddSingleton(connection);
 
         // Messaging Services - RabbitMqEventPublisher now has built-in resilience
