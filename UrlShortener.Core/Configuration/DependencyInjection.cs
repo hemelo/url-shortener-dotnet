@@ -31,11 +31,37 @@ public static class DependencyInjection
     public static void AddInfrastructure(this IServiceCollection services, IConfiguration configuration)
     {
         // Database
-        services.AddDbContext<AppDbContext>(options =>
-            options.UseNpgsql(configuration.GetConnectionString("Default")));
+        services.AddDbContext<AppDbContext>((serviceProvider, options) =>
+        {
+            var loggerFactory = serviceProvider.GetRequiredService<ILoggerFactory>();
 
-        services.AddDbContextFactory<AppDbContext>(options =>
-            options.UseNpgsql(configuration.GetConnectionString("Default")));
+            options.UseNpgsql(configuration.GetConnectionString("Default"))
+                .UseLoggerFactory(loggerFactory);
+
+            // Enable sensitive data logging in development only
+            var environment = configuration.GetValue<string>("ASPNETCORE_ENVIRONMENT");
+            if (environment == "Development")
+            {
+                options.EnableSensitiveDataLogging();
+                options.EnableDetailedErrors();
+            }
+        });
+
+        services.AddDbContextFactory<AppDbContext>((serviceProvider, options) =>
+        {
+            var loggerFactory = serviceProvider.GetRequiredService<ILoggerFactory>();
+
+            options.UseNpgsql(configuration.GetConnectionString("Default"))
+                .UseLoggerFactory(loggerFactory);
+
+            // Enable sensitive data logging in development only
+            var environment = configuration.GetValue<string>("ASPNETCORE_ENVIRONMENT");
+            if (environment == "Development")
+            {
+                options.EnableSensitiveDataLogging();
+                options.EnableDetailedErrors();
+            }
+        });
 
         // Redis
         var redisConnection = configuration["Redis"] ?? "localhost:6379";
@@ -84,16 +110,75 @@ public static class DependencyInjection
 
     public static void ConfigureSerilog(this IHostBuilder hostBuilder)
     {
-        hostBuilder.UseSerilog((context, configuration) => configuration
-            .Enrich.FromLogContext()
-            .WriteTo.Console()
-            .WriteTo.Elasticsearch(new ElasticsearchSinkOptions(
+        hostBuilder.UseSerilog((context, configuration) =>
+        {
+            var environment = context.HostingEnvironment.EnvironmentName;
+            var appName = context.Configuration["ApplicationName"] ?? "UrlShortener.API";
+
+            var isDevelopment = environment.Equals("Development", StringComparison.OrdinalIgnoreCase);
+
+            configuration
+                // Enrichment - add contextual information to all logs
+                .Enrich.FromLogContext()
+                .Enrich.WithProperty("Application", appName)
+                .Enrich.WithProperty("Environment", environment)
+                .Enrich.WithProperty("MachineName", Environment.MachineName)
+                .Enrich.WithProperty("ProcessId", Environment.ProcessId)
+
+                // Minimum level configuration - Debug for Development, Information for others
+                .MinimumLevel.Is(isDevelopment
+                    ? Serilog.Events.LogEventLevel.Debug
+                    : Serilog.Events.LogEventLevel.Information)
+                .MinimumLevel.Override("Microsoft", Serilog.Events.LogEventLevel.Warning)
+                .MinimumLevel.Override("Microsoft.EntityFrameworkCore.Database.Command",
+                    Serilog.Events.LogEventLevel.Information)
+                .MinimumLevel.Override("Microsoft.EntityFrameworkCore.Infrastructure",
+                    Serilog.Events.LogEventLevel.Warning)
+                .MinimumLevel.Override("System", Serilog.Events.LogEventLevel.Warning)
+
+                // Console sink with structured output
+                .WriteTo.Console(
+                    outputTemplate: "[{Timestamp:HH:mm:ss} {Level:u3}] {Message:lj} " +
+                                   "{Properties:j}{NewLine}{Exception}",
+                    theme: Serilog.Sinks.SystemConsole.Themes.AnsiConsoleTheme.Code);
+
+            // Rolling file sink for Development environment only
+            if (isDevelopment)
+            {
+                var logsPath = context.Configuration["Logging:FilePath"] ?? "logs/urlshortener-api-.log";
+
+                configuration.WriteTo.File(
+                    path: logsPath,
+                    rollingInterval: Serilog.RollingInterval.Day,
+                    retainedFileCountLimit: 7, // Keep 7 days of logs
+                    fileSizeLimitBytes: 100_000_000, // 100 MB per file
+                    rollOnFileSizeLimit: true,
+                    outputTemplate: "[{Timestamp:yyyy-MM-dd HH:mm:ss.fff zzz}] [{Level:u3}] [{SourceContext}] " +
+                                   "{Message:lj}{NewLine}{Properties:j}{NewLine}{Exception}",
+                    shared: true // Allow multiple processes to write to the same file
+                );
+
+                Console.WriteLine($"[Serilog] Rolling file logging enabled for Development: {logsPath}");
+            }
+
+            // Elasticsearch sink with enhanced configuration
+            configuration.WriteTo.Elasticsearch(new ElasticsearchSinkOptions(
                 new Uri(context.Configuration["Elastic:Url"] ?? "http://localhost:9200"))
             {
                 AutoRegisterTemplate = true,
+                AutoRegisterTemplateVersion = Serilog.Sinks.Elasticsearch.AutoRegisterTemplateVersion.ESv7,
                 DetectElasticsearchVersion = true,
-                PipelineName = context.Configuration["Elastic:IngestPipeline"]
-            }));
+                PipelineName = context.Configuration["Elastic:IngestPipeline"],
+                IndexFormat = $"urlshortener-api-logs-{environment.ToLower()}-{{0:yyyy.MM.dd}}",
+                NumberOfShards = 2,
+                NumberOfReplicas = 1,
+                EmitEventFailure = Serilog.Sinks.Elasticsearch.EmitEventFailureHandling.WriteToSelfLog,
+                FailureCallback = (logEvent, exception) => Console.WriteLine($"Unable to submit event to Elasticsearch: {logEvent.MessageTemplate}"),
+                ModifyConnectionSettings = x => x.BasicAuthentication(
+                    context.Configuration["Elastic:Username"],
+                    context.Configuration["Elastic:Password"])
+            });
+        });
     }
 
     public static void AddAuthenticationServices(this IServiceCollection services, IConfiguration configuration)

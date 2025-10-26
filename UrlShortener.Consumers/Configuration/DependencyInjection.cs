@@ -30,8 +30,21 @@ public static class DependencyInjection
 
         // Database
         var connectionString = configuration.GetConnectionString("Default");
-        services.AddDbContextFactory<AppDbContext>(options =>
-            options.UseNpgsql(connectionString));
+        services.AddDbContextFactory<AppDbContext>((serviceProvider, options) =>
+        {
+            var loggerFactory = serviceProvider.GetRequiredService<ILoggerFactory>();
+
+            options.UseNpgsql(connectionString)
+                .UseLoggerFactory(loggerFactory);
+
+            // Enable sensitive data logging in development only
+            var environment = configuration.GetValue<string>("DOTNET_ENVIRONMENT");
+            if (environment == "Development")
+            {
+                options.EnableSensitiveDataLogging();
+                options.EnableDetailedErrors();
+            }
+        });
 
         // RabbitMQ Connection
         var rabbitMqConfig = configuration.GetSection(RabbitMqOptions.SectionName).Get<RabbitMqOptions>()
@@ -85,18 +98,73 @@ public static class DependencyInjection
         builder.Services.AddSerilog((serviceProvider, loggerConfiguration) =>
         {
             var configuration = serviceProvider.GetRequiredService<IConfiguration>();
+            var environment = builder.Environment.EnvironmentName;
+            var appName = configuration["ApplicationName"] ?? "UrlShortener.Consumers";
+
+            var isDevelopment = environment.Equals("Development", StringComparison.OrdinalIgnoreCase);
 
             loggerConfiguration
+                // Enrichment - add contextual information to all logs
                 .Enrich.FromLogContext()
-                .WriteTo.Console()
-                .WriteTo.Elasticsearch(new ElasticsearchSinkOptions(
-                    new Uri(configuration["Elastic:Url"] ?? "http://localhost:9200"))
-                {
-                    AutoRegisterTemplate = true,
-                    DetectElasticsearchVersion = true,
-                    IndexFormat = "urlshortener-consumers-{0:yyyy.MM.dd}",
-                    PipelineName = configuration["Elastic:IngestPipeline"]
-                });
+                .Enrich.WithProperty("Application", appName)
+                .Enrich.WithProperty("Environment", environment)
+                .Enrich.WithProperty("MachineName", Environment.MachineName)
+                .Enrich.WithProperty("ProcessId", Environment.ProcessId)
+
+                // Minimum level configuration - Debug for Development, Information for others
+                .MinimumLevel.Is(isDevelopment
+                    ? Serilog.Events.LogEventLevel.Debug
+                    : Serilog.Events.LogEventLevel.Information)
+                .MinimumLevel.Override("Microsoft", Serilog.Events.LogEventLevel.Warning)
+                .MinimumLevel.Override("Microsoft.EntityFrameworkCore.Database.Command",
+                    Serilog.Events.LogEventLevel.Information)
+                .MinimumLevel.Override("Microsoft.EntityFrameworkCore.Infrastructure",
+                    Serilog.Events.LogEventLevel.Warning)
+                .MinimumLevel.Override("System", Serilog.Events.LogEventLevel.Warning)
+                .MinimumLevel.Override("RabbitMQ.Client", Serilog.Events.LogEventLevel.Warning)
+
+                // Console sink with structured output
+                .WriteTo.Console(
+                    outputTemplate: "[{Timestamp:HH:mm:ss} {Level:u3}] {Message:lj} " +
+                                   "{Properties:j}{NewLine}{Exception}",
+                    theme: Serilog.Sinks.SystemConsole.Themes.AnsiConsoleTheme.Code);
+
+            // Rolling file sink for Development environment only
+            if (isDevelopment)
+            {
+                var logsPath = configuration["Logging:FilePath"] ?? "logs/urlshortener-consumers-.log";
+
+                loggerConfiguration.WriteTo.File(
+                    path: logsPath,
+                    rollingInterval: Serilog.RollingInterval.Day,
+                    retainedFileCountLimit: 7, // Keep 7 days of logs
+                    fileSizeLimitBytes: 100_000_000, // 100 MB per file
+                    rollOnFileSizeLimit: true,
+                    outputTemplate: "[{Timestamp:yyyy-MM-dd HH:mm:ss.fff zzz}] [{Level:u3}] [{SourceContext}] " +
+                                   "{Message:lj}{NewLine}{Properties:j}{NewLine}{Exception}",
+                    shared: true // Allow multiple processes to write to the same file
+                );
+
+                Console.WriteLine($"[Serilog] Rolling file logging enabled for Development: {logsPath}");
+            }
+
+            // Elasticsearch sink with enhanced configuration
+            loggerConfiguration.WriteTo.Elasticsearch(new ElasticsearchSinkOptions(
+                new Uri(configuration["Elastic:Url"] ?? "http://localhost:9200"))
+            {
+                AutoRegisterTemplate = true,
+                AutoRegisterTemplateVersion = Serilog.Sinks.Elasticsearch.AutoRegisterTemplateVersion.ESv7,
+                DetectElasticsearchVersion = true,
+                PipelineName = configuration["Elastic:IngestPipeline"],
+                IndexFormat = $"urlshortener-consumers-logs-{environment.ToLower()}-{{0:yyyy.MM.dd}}",
+                NumberOfShards = 2,
+                NumberOfReplicas = 1,
+                EmitEventFailure = Serilog.Sinks.Elasticsearch.EmitEventFailureHandling.WriteToSelfLog,
+                FailureCallback = (logEvent, exception) => Console.WriteLine($"Unable to submit event to Elasticsearch: {logEvent.MessageTemplate}"),
+                ModifyConnectionSettings = x => x.BasicAuthentication(
+                    configuration["Elastic:Username"],
+                    configuration["Elastic:Password"])
+            });
         });
     }
 }
