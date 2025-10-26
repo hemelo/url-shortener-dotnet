@@ -7,7 +7,7 @@ namespace UrlShortener.Messaging.Contracts.Events;
 /// Routes to the main exchange for URL management operations
 /// </summary>
 [EventRouting(
-    routingKey: "url.{eventType}",
+    RoutingKey = "url.created",
     Exchange = "urlshortener.events",
     Description = "Published when a new shortened URL is created")]
 public record UrlCreatedEvent

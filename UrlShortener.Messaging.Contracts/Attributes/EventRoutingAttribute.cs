@@ -10,7 +10,7 @@ public sealed class EventRoutingAttribute : Attribute
     /// <summary>
     /// The exchange name to publish to. If null, uses default exchange from configuration.
     /// </summary>
-    public string? Exchange { get; set; }
+    public required string Exchange { get; set; }
 
     /// <summary>
     /// The routing key pattern. Supports placeholders:
@@ -24,9 +24,4 @@ public sealed class EventRoutingAttribute : Attribute
     /// Optional description for documentation purposes
     /// </summary>
     public string? Description { get; set; }
-
-    public EventRoutingAttribute(string routingKey)
-    {
-        RoutingKey = routingKey;
-    }
 }

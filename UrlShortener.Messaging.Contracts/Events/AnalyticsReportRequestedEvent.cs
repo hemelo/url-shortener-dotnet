@@ -7,7 +7,7 @@ namespace UrlShortener.Messaging.Contracts.Events;
 /// Routes to analytics exchange for report generation
 /// </summary>
 [EventRouting(
-    routingKey: "analytics.report.requested",
+    RoutingKey = "analytics.report.requested",
     Exchange = "urlshortener.analytics",
     Description = "Published when a user requests an analytics report")]
 public record AnalyticsReportRequestedEvent

@@ -7,8 +7,8 @@ namespace UrlShortener.Messaging.Contracts.Events;
 /// Routes to a separate lifecycle exchange for cleanup operations
 /// </summary>
 [EventRouting(
-    routingKey: "lifecycle.expired",
-    Exchange = "urlshortener.lifecycle",
+    RoutingKey = "url.expired",
+    Exchange = "urlshortener.events",
     Description = "Published when a shortened URL expires and should be archived")]
 public record UrlExpiredEvent
 {

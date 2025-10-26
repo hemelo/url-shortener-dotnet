@@ -6,7 +6,7 @@ namespace UrlShortener.Messaging.Contracts.Events;
 /// Event triggered when a shortened URL is clicked
 /// </summary>
 [EventRouting(
-    routingKey: "url.{eventType}",
+    RoutingKey = "urlshortener.clicked",
     Exchange = "urlshortener.events",
     Description = "Published when a user clicks on a shortened URL")]
 public record UrlClickedEvent
