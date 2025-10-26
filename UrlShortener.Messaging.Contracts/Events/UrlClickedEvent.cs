@@ -1,5 +1,14 @@
-namespace UrlShortener.Core.Domain.Events;
+using UrlShortener.Messaging.Contracts.Attributes;
 
+namespace UrlShortener.Messaging.Contracts.Events;
+
+/// <summary>
+/// Event triggered when a shortened URL is clicked
+/// </summary>
+[EventRouting(
+    routingKey: "url.{eventType}",
+    Exchange = "urlshortener.events",
+    Description = "Published when a user clicks on a shortened URL")]
 public record UrlClickedEvent
 {
     public required string Hash { get; init; }
