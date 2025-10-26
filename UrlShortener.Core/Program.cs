@@ -83,6 +83,7 @@ app.UseSwaggerUI(options =>
 
 app.UseHttpsRedirection();
 app.UseCorrelationId(); // Must be before Serilog request logging to capture correlation ID
+app.UseMetrics(); // Collect metrics for all requests
 app.UseSerilogRequestLogging(options =>
 {
     options.EnrichDiagnosticContext = (diagnosticContext, httpContext) =>
@@ -99,5 +100,8 @@ app.UseAuthorization();
 // Map Endpoints
 app.MapUrlEndpoints();
 app.MapHealthCheckEndpoints();
+
+// Prometheus metrics endpoint
+app.MapPrometheusScrapingEndpoint("/metrics");
 
 app.Run();

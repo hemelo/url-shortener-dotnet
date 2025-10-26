@@ -98,14 +98,61 @@ public static class DependencyInjection
 
     public static void AddObservability(this IServiceCollection services, IConfiguration configuration)
     {
-        // OpenTelemetry + Jaeger
+        var serviceName = configuration["ApplicationName"] ?? "url-shortener";
+        var serviceVersion = configuration["ServiceVersion"] ?? "1.0.0";
+        var environment = configuration.GetValue<string>("ASPNETCORE_ENVIRONMENT") ?? "Development";
+
+        // Add metrics collector
+        services.AddSingleton<Infrastructure.Observability.MetricsCollector>();
+
+        // OpenTelemetry with tracing and metrics
         services.AddOpenTelemetry()
+            .ConfigureResource(resource => resource
+                .AddService(serviceName: serviceName, serviceVersion: serviceVersion)
+                .AddAttributes(new Dictionary<string, object>
+                {
+                    ["environment"] = environment,
+                    ["host.name"] = Environment.MachineName
+                }))
             .WithTracing(tracing => tracing
-                .SetResourceBuilder(ResourceBuilder.CreateDefault().AddService("url-shortener"))
+                .AddAspNetCoreInstrumentation(options =>
+                {
+                    options.RecordException = true;
+                    options.EnrichWithHttpRequest = (activity, request) =>
+                    {
+                        activity.SetTag("http.request_content_type", request.ContentType);
+                        activity.SetTag("http.request_content_length", request.ContentLength);
+                    };
+                    options.EnrichWithHttpResponse = (activity, response) =>
+                    {
+                        activity.SetTag("http.response_content_type", response.ContentType);
+                        activity.SetTag("http.response_content_length", response.ContentLength);
+                    };
+                })
+                .AddHttpClientInstrumentation()
+                .AddEntityFrameworkCoreInstrumentation(options =>
+                {
+                    options.SetDbStatementForText = true;
+                    options.SetDbStatementForStoredProcedure = true;
+                    options.EnrichWithIDbCommand = (activity, command) =>
+                    {
+                        activity.SetTag("db.statement_length", command.CommandText?.Length ?? 0);
+                    };
+                })
+                .AddOtlpExporter(options =>
+                {
+                    options.Endpoint = new Uri(configuration["OpenTelemetry:OtlpEndpoint"] ?? "http://localhost:4317");
+                }))
+            .WithMetrics(metrics => metrics
                 .AddAspNetCoreInstrumentation()
                 .AddHttpClientInstrumentation()
-                .AddEntityFrameworkCoreInstrumentation()
-                .AddOtlpExporter());
+                .AddRuntimeInstrumentation()
+                .AddProcessInstrumentation()
+                .AddMeter("UrlShortener.Core")
+                .AddPrometheusExporter());
+
+        // Add Prometheus endpoint
+        services.AddMetrics();
     }
 
     public static void ConfigureSerilog(this IHostBuilder hostBuilder)
