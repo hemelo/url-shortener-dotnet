@@ -1,6 +1,9 @@
 using Microsoft.OpenApi.Models;
+using Serilog;
 using UrlShortener.Core.Configuration;
 using UrlShortener.Core.Presentation.Endpoints;
+using UrlShortener.Core.Shared.Extensions;
+using UrlShortener.Core.Shared.Middleware;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -79,7 +82,17 @@ app.UseSwaggerUI(options =>
 });
 
 app.UseHttpsRedirection();
-app.UseSerilogRequestLogging();
+app.UseCorrelationId(); // Must be before Serilog request logging to capture correlation ID
+app.UseSerilogRequestLogging(options =>
+{
+    options.EnrichDiagnosticContext = (diagnosticContext, httpContext) =>
+    {
+        diagnosticContext.Set("CorrelationId", httpContext.GetCorrelationId());
+        diagnosticContext.Set("RequestHost", httpContext.Request.Host.Value);
+        diagnosticContext.Set("RequestScheme", httpContext.Request.Scheme);
+        diagnosticContext.Set("UserAgent", httpContext.Request.Headers.UserAgent.ToString());
+    };
+});
 app.UseAuthentication();
 app.UseAuthorization();
 

@@ -57,6 +57,9 @@ public static class UrlEndpoints
             return Results.NotFound();
         }
 
+        // Get correlation ID for distributed tracing
+        var correlationId = httpContext.GetCorrelationId();
+
         // Publish click event asynchronously - fire and forget
         // This is extremely fast and won't block the redirect
         _ = Task.Run(() =>
@@ -67,7 +70,8 @@ public static class UrlEndpoints
                 IpAddress = ip ?? "unknown",
                 UserAgent = userAgent,
                 ClickedAt = DateTimeOffset.UtcNow,
-                Referrer = httpContext.Request.Headers.Referer.ToString()
+                Referrer = httpContext.Request.Headers.Referer.ToString(),
+                CorrelationId = correlationId
             });
         });
 

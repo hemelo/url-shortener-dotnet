@@ -18,4 +18,9 @@ public record UrlClickedEvent
     public string? Referrer { get; init; }
     public string? Country { get; init; }
     public string? City { get; init; }
+
+    /// <summary>
+    /// Correlation ID for distributed tracing across API and consumers
+    /// </summary>
+    public string? CorrelationId { get; init; }
 }
