@@ -1,10 +1,12 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
+using Polly;
 using UrlShortener.Core.Application.DTOs;
 using UrlShortener.Core.Application.Interfaces;
 using UrlShortener.Core.Domain.Entities;
 using UrlShortener.Core.Infrastructure.Data;
+using UrlShortener.Core.Infrastructure.Resilience;
 using UrlShortener.Core.Shared.Utilities;
 
 namespace UrlShortener.Core.Application.Services;
@@ -14,6 +16,7 @@ public class UrlShortenerService : IUrlShortenerService
     private readonly AppDbContext _dbContext;
     private readonly IConfiguration _configuration;
     private readonly ILogger<UrlShortenerService> _logger;
+    private readonly IAsyncPolicy _resiliencePolicy;
 
     public UrlShortenerService(
         AppDbContext dbContext,
@@ -23,6 +26,9 @@ public class UrlShortenerService : IUrlShortenerService
         _dbContext = dbContext;
         _configuration = configuration;
         _logger = logger;
+
+        // Create resilience policy for database operations
+        _resiliencePolicy = ResiliencePolicies.CreateDatabaseResiliencePolicy(logger);
     }
 
     public async Task<(UrlCreateResponse? Response, ErrorResponse? Error)> CreateShortUrlAsync(
@@ -37,60 +43,65 @@ public class UrlShortenerService : IUrlShortenerService
             return (null, new ErrorResponse(error!));
         }
 
-        // Fast path: check existing
-        var existing = await _dbContext.Urls
-            .AsNoTracking()
-            .FirstOrDefaultAsync(u => u.LongUrlNorm == normalized);
-
-        if (existing is not null)
-        {
-            return (new UrlCreateResponse($"{shortDomain}/{existing.HashValue}"), null);
-        }
-
-        // New: allocate id (sequence) → Base62(7)
-        var entity = new UrlEntity
-        {
-            LongUrl = request.LongUrl,
-            LongUrlNorm = normalized,
-            CreatedBy = userId,
-            CreatedAt = DateTimeOffset.UtcNow
-        };
-
-        _dbContext.Urls.Add(entity);
-
         try
         {
-            await _dbContext.SaveChangesAsync(); // Gets entity.Id from sequence
-            entity.HashValue = Base62Encoder.Encode(entity.Id).PadLeft(7, '0');
-            await _dbContext.SaveChangesAsync();
-
-            _logger.LogInformation("Created short {Hash} for {Url} by {User}",
-                entity.HashValue, normalized, userId);
-
-            return (new UrlCreateResponse($"{shortDomain}/{entity.HashValue}"), null);
-        }
-        catch (DbUpdateException)
-        {
-            // Race: someone else inserted the same normalized URL
-            var winner = await _dbContext.Urls
-                .AsNoTracking()
-                .FirstOrDefaultAsync(u => u.LongUrlNorm == normalized);
-
-            if (winner is not null)
+            return await _resiliencePolicy.ExecuteAsync(async () =>
             {
-                return (new UrlCreateResponse($"{shortDomain}/{winner.HashValue}"), null);
-            }
+                // Check for existing URL mapping to avoid duplicates
+                var existing = await _dbContext.Urls
+                    .AsNoTracking()
+                    .FirstOrDefaultAsync(u => u.LongUrlNorm == normalized);
 
-            throw;
+                if (existing != null)
+                {
+                    _logger.LogInformation("Returning existing short URL for {LongUrl}", request.LongUrl);
+                    return (new UrlCreateResponse($"{shortDomain}/{existing.HashValue}"), null);
+                }
+
+                // Generate a random ID using timestamp + random to avoid collisions
+                // Using the lower 42 bits of timestamp (milliseconds since epoch) and 22 bits of randomness
+                // This gives us a 64-bit ID with excellent collision resistance
+                var timestamp = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                var random = Random.Shared.Next(0, 1 << 22); // 22 bits of randomness
+                var id = (timestamp << 22) | random;
+
+                var hashValue = Base62Encoder.Encode(id);
+
+                var newEntity = new UrlEntity
+                {
+                    Id = id,
+                    HashValue = hashValue,
+                    LongUrl = request.LongUrl,
+                    LongUrlNorm = normalized,
+                    CreatedAt = DateTimeOffset.UtcNow,
+                    CreatedBy = userId,
+                    ClickCount = 0
+                };
+
+                // Insert with resilience policy (already wrapped in ExecuteAsync)
+                _dbContext.Urls.Add(newEntity);
+                await _dbContext.SaveChangesAsync();
+
+                _logger.LogInformation("Created short URL {Hash} for {LongUrl}", hashValue, request.LongUrl);
+                return (new UrlCreateResponse($"{shortDomain}/{hashValue}"), null);
+            });
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to create short URL for {LongUrl}", request.LongUrl);
+            return (null, new ErrorResponse("Failed to create short URL. Please try again."));
         }
     }
 
     public async Task<string?> GetLongUrlAsync(string hash)
     {
-        var entity = await _dbContext.Urls
-            .AsNoTracking()
-            .FirstOrDefaultAsync(u => u.HashValue == hash);
+        return await _resiliencePolicy.ExecuteAsync(async () =>
+        {
+            var entity = await _dbContext.Urls
+                .AsNoTracking()
+                .FirstOrDefaultAsync(u => u.HashValue == hash);
 
-        return entity?.LongUrl;
+            return entity?.LongUrl;
+        });
     }
 }
