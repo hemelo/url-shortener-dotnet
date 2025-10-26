@@ -1,5 +1,8 @@
-namespace UrlShortener.Core.Domain.Entities;
+namespace UrlShortener.Messaging.Contracts.Models;
 
+/// <summary>
+/// Shared URL entity contract used by core and consumer services.
+/// </summary>
 public class UrlEntity
 {
     public long Id { get; set; }

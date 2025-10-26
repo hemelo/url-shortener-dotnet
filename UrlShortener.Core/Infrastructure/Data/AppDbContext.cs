@@ -1,5 +1,5 @@
 using Microsoft.EntityFrameworkCore;
-using UrlShortener.Core.Domain.Entities;
+using UrlShortener.Messaging.Contracts.Models;
 
 namespace UrlShortener.Core.Infrastructure.Data;
 

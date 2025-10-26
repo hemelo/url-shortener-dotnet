@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using UrlShortener.Messaging.Contracts.Models;
 
 namespace UrlShortener.Consumers.Infrastructure.Data;
 

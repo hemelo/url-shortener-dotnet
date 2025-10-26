@@ -4,10 +4,10 @@ using Microsoft.Extensions.Logging;
 using Polly;
 using UrlShortener.Core.Application.DTOs;
 using UrlShortener.Core.Application.Interfaces;
-using UrlShortener.Core.Domain.Entities;
 using UrlShortener.Core.Infrastructure.Data;
 using UrlShortener.Core.Infrastructure.Resilience;
 using UrlShortener.Core.Shared.Utilities;
+using UrlShortener.Messaging.Contracts.Models;
 
 namespace UrlShortener.Core.Application.Services;
 
