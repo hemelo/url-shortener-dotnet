@@ -3,10 +3,11 @@ using Microsoft.AspNetCore.Http.HttpResults;
 using Serilog;
 using UrlShortener.Core.Application.DTOs;
 using UrlShortener.Core.Application.Interfaces;
-using UrlShortener.Core.Domain.Events;
 using UrlShortener.Core.Infrastructure.Messaging;
 using UrlShortener.Core.Shared.Extensions;
 using UrlShortener.Core.Shared.Utilities;
+using UrlShortener.Messaging.Contracts.Events;
+using UrlShortener.Messaging.Contracts.Interfaces;
 
 namespace UrlShortener.Core.Presentation.Endpoints;
 
